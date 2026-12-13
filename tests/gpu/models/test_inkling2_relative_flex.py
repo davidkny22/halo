@@ -6,19 +6,26 @@ the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 to
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
 at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
+import os
 import time
+from contextlib import contextmanager
+from unittest import TestCase, mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
+from halo.hardware import detect_gpu_model
+from halo.models.attention import inkling2_relative_flex as entry
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
 )
+from halo.models.attention.inkling2_training import admission, checkpoint
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.inkling2 import excite_messages
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -229,6 +236,114 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def _mini_operands(length, seed):
+    generator = torch.Generator(device=DEV).manual_seed(seed)
+
+    def draw(*shape, scale=1.0):
+        return (torch.randn(*shape, device=DEV, generator=generator) * scale).to(torch.bfloat16)
+
+    return {
+        "q": draw(1, length, 24, 128),
+        "k": draw(1, length, 8, 128),
+        "v": draw(1, length, 8, 128),
+        "features": draw(1, length, 24, 16, scale=0.5),
+        "table": draw(16, 1024, scale=0.5),
+        "sink": draw(1, length, 24),
+    }
+
+
+def _mini_call(x, bias, positions, window):
+    attention = loop_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+        INKLING2_RELATIVE_FLEX, loop_modeling.eager_attention_forward
+    )
+    out, weights = attention(
+        None,
+        x["q"].transpose(1, 2),
+        x["k"].transpose(1, 2),
+        x["v"].transpose(1, 2),
+        None,
+        scaling=x["q"].shape[-1] ** -0.5,
+        position_bias=bias,
+        position_ids=positions,
+        sliding_window=window,
+        sinks=x["sink"].transpose(1, 2).unsqueeze(-1),
+    )
+    assert weights is None
+    return out
+
+
+def _skip_training_check():
+    if detect_gpu_model() == "B300":
+        return False
+    log("Skipping the Inkling 2 training kernel check on this GPU.")
+    return True
+
+
+@contextmanager
+def _training_settings(length):
+    with (
+        mock.patch.multiple(entry, PLAIN_FLOOR=length, PACKED_FLOOR=length, FULL_ROW_RANGES=(), SLIDING_ROW_RANGES=()),
+        mock.patch.multiple(admission, stock_reasons=set(), served_routes=set()),
+        mock.patch.dict(os.environ, HALO_INKLING2_FORCE_STOCK="0"),
+    ):
+        yield
+
+
+def _mini_bias_producer(x):
+    features = x["features"]
+    hidden = features.flatten(2)
+    config = loop_modeling.Inkling2LoopTextConfig(
+        **(TINY_INKLING2_LOOP_TEXT | {"hidden_size": hidden.shape[-1], "d_rel": features.shape[-1]})
+    )
+    producer = loop_modeling.Inkling2LoopRelativePositionBias(
+        config, features.shape[2], x["table"].shape[1], log_scaling=False
+    ).to(device=hidden.device, dtype=hidden.dtype)
+    with torch.no_grad():
+        producer.linear.weight.copy_(torch.eye(hidden.shape[-1], device=hidden.device, dtype=hidden.dtype))
+        producer.proj.copy_(x["table"])
+    producer.emits_bias_inputs = True
+    return producer, hidden
+
+
+@torch.no_grad()
+def check_training_wiring():
+    """The patched Mini bias producer reaches the selected training kernel through the registered entry."""
+    if _skip_training_check():
+        return
+    length = 1536
+    x = _mini_operands(length, 0)
+    producer, hidden = _mini_bias_producer(x)
+    positions = torch.arange(length, device=DEV).unsqueeze(0)
+    distance = loop_modeling.get_relative_distance(hidden, None, True)
+    normalized = producer.norm(producer.linear(hidden).view_as(x["features"]), positions)
+    product = (normalized @ producer.proj).transpose(1, 2)
+    window = x["table"].shape[1]
+
+    def check_served():
+        with mock.patch.object(checkpoint, "_forward", wraps=checkpoint._forward) as forward:
+            _mini_call(x, producer(hidden, distance, positions), positions, window)
+            assert forward.call_count == 1, "The relative-bias producer did not reach the training kernel."
+
+    with _training_settings(length):
+        with (
+            mock.patch.dict(os.environ, HALO_INKLING2_FORCE_STOCK="1"),
+            mock.patch.object(checkpoint, "_forward", wraps=checkpoint._forward) as forward,
+        ):
+            forced = _mini_call(x, producer(hidden, distance, positions), positions, window)
+            reference = _mini_call(x, product, positions, window)
+            assert forward.call_count == 0
+            assert torch.equal(forced.contiguous().view(torch.uint8), reference.contiguous().view(torch.uint8))
+        with mock.patch.object(admission.logger, "handle", wraps=admission.logger.handle) as logged:
+            check_served()
+            assert any(
+                "served sliding at length 1536, batch 1, layout plain, form one row." in call.args[0].getMessage()
+                for call in logged.call_args_list
+            )
+        with mock.patch.object(producer, "forward", return_value=product):
+            with TestCase().assertRaisesRegex(AssertionError, "did not reach the training kernel"):
+                check_served()
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -243,6 +358,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "training_wiring", check_training_wiring)
     return {"checks": checks}
 
 
