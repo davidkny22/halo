@@ -15,7 +15,7 @@ from transformers.utils import is_flash_attn_2_available
 
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
-from halo.models.attention.determinism import FLASH_ATTENTION_DETERMINISTIC_ENV, flash_attention_deterministic
+from halo.models.attention import determinism
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
     SINK_CARRYING_ATTN_HINT,
@@ -59,6 +59,7 @@ FLASH_SINK_PARAM_NAMES = ("s_aux", "learnable_sink")
 FLASH_MAX_HEAD_DIM = 256
 # The query/key head width flash-attn-4 trains on its dedicated SM100/SM110 2-CTA backward kernel.
 FA4_DEDICATED_HEAD_DIM = 256
+FLASH_ATTENTION_DETERMINISTIC_ENV = determinism.FLASH_ATTENTION_DETERMINISTIC_ENV
 _KERNELS_DROPPING_ATTENTION_DROPOUT = ("flash_attention_3", "flash_attention_4")
 _ATTENTION_CLASS_TABLE_SUFFIX = "_ATTENTION_CLASSES"
 
@@ -198,6 +199,11 @@ def flash_attention_2_in_place_of_fa4(reason: str) -> str:
     if is_global_main_process():
         logger.warning(f"{reason}; falling back to attn_implementation='flash_attention_2'.")
     return "flash_attention_2"
+
+
+def flash_attention_deterministic() -> bool:
+    """Read the transformers determinism request used in attention selection."""
+    return determinism.flash_attention_deterministic()
 
 
 def enable_flash_attention_deterministic() -> None:
