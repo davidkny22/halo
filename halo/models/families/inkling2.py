@@ -1,5 +1,5 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
+gates at the run dtype, the relative bias inputs ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, RelativeBiasInputs
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -107,21 +107,19 @@ def _relative_distance_forward(upstream):
 
 
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
-    ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Give relative flex the normalized features and distance table. Eager attention consumes a dense bias."""
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
         q_len, kv_len = relative_distance.shape[-2:]
-        if not getattr(self, "emits_compact_logits", False) or q_len != kv_len:
+        if not getattr(self, "emits_bias_inputs", False) or q_len != kv_len:
             if relative_distance.stride() == (0, 0):  # get_relative_distance's stand-in for an uncached forward
                 positions = torch.arange(q_len, device=relative_distance.device)
                 relative_distance = positions[:, None] - positions[None, :]
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        return RelativeBiasInputs(relative_states, self.proj)
 
     return forward
 
@@ -135,7 +133,7 @@ def _decoder_layer_forward(upstream):
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
         attention = self.self_attn
-        attention.relative_position_bias.emits_compact_logits = (
+        attention.relative_position_bias.emits_bias_inputs = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
         )
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None

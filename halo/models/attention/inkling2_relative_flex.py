@@ -49,6 +49,13 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 
 
+class RelativeBiasInputs(NamedTuple):
+    """Normalized per-query features and the table indexed by relative distance."""
+
+    features: torch.Tensor
+    table: torch.Tensor
+
+
 class _WarmupCall(NamedTuple):
     """What the compiled kernel's guards key on."""
 
@@ -143,13 +150,14 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: RelativeBiasInputs | torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
-    ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
+    """Text calls take relative bias inputs or compact logits of shape ``[B, H, Q, rel_extent]``.
+    Queries have shape ``[B, H, Q, D]``, keys and values ``[B, KV, Q, D]``, and sinks ``[B, H, Q, 1]``.
+    The optional padding mask has two dimensions.
 
     The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
     ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
@@ -183,6 +191,8 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
+    if isinstance(position_bias, RelativeBiasInputs):
+        position_bias = (position_bias.features @ position_bias.table).transpose(1, 2)
     extent = position_bias.shape[-1]
     if position_bias.shape != (batch, query.shape[1], length, extent):
         raise ValueError(
@@ -197,7 +207,7 @@ def inkling2_relative_flex_attention(
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
+        # Pad in the sequence-major layout of the relative product.
         position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
             1, 2
         )
@@ -285,7 +295,7 @@ def warm_inkling2_relative_flex_kernels(
                 zeros(1, call.kv_heads, seq, call.head_dim),
                 None,
                 call.scaling,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
+                # The compiled graph guards on the strides of the transposed relative product.
                 position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
                 sinks=zeros(1, call.heads, seq, 1),
                 position_ids=position_ids,
