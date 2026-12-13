@@ -10,6 +10,7 @@ import math
 import os
 import time
 from contextlib import contextmanager
+from statistics import median
 from unittest import TestCase, mock
 
 import torch
@@ -24,6 +25,7 @@ from halo.models.attention.inkling2_relative_flex import (
     register_inkling2_relative_flex,
 )
 from halo.models.attention.inkling2_training import admission, checkpoint
+from halo.models.attention.inkling2_training.normalization import normalization_bound
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
@@ -454,6 +456,143 @@ def check_training_forward_identity():
         )
 
 
+def _packed_positions(length):
+    positions = torch.arange(length, device=DEV).unsqueeze(0)
+    first, second = length // 5, 3 * length // 5
+    positions[:, first:second] -= first
+    positions[:, second:] -= second
+    return positions
+
+
+def _mini_checkpoint_trial(inputs, upstream, positions, stock, measure_memory=False):
+    first = _mini_leaves(inputs)
+    again = _mini_leaves(inputs)
+    again["table"] = first["table"].detach().requires_grad_()
+    positions = positions.clone()
+    peaks = {}
+    baseline = torch.cuda.memory_allocated()
+
+    def visit(name, fn):
+        if measure_memory:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+        result = fn()
+        if measure_memory:
+            torch.cuda.synchronize()
+            peaks[name] = torch.cuda.max_memory_allocated() - baseline
+        return result
+
+    def call(x):
+        return _mini_call(x, entry.RelativeBiasInputs(x["features"], x["table"]), positions, None)
+
+    with (
+        mock.patch.dict(os.environ, HALO_INKLING2_FORCE_STOCK="1" if stock else "0"),
+        _training_forward_visits() as calls,
+    ):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        with torch.no_grad():
+            detached = visit("forward", lambda: call(first))
+        assert calls == ([] if stock else [False]), "The first forward ran an unexpected training route."
+        del detached
+        with torch.enable_grad():
+            output = visit("recompute", lambda: call(again))
+            assert calls == ([] if stock else [False, True]), "The recompute ran an unexpected training route."
+            visit("backward", lambda: output.backward(upstream))
+        torch.cuda.synchronize()
+        elapsed_ms = (time.perf_counter() - start) * 1000
+    return elapsed_ms, peaks
+
+
+def check_training_time_and_memory():
+    """The complete checkpointed Mini call is faster than stock and fits each stock pass."""
+    if _skip_training_check():
+        return
+    length = 8192
+    inputs = _mini_operands(length, 4)
+    upstream = _mini_upstream(inputs, 5)
+    positions = _packed_positions(length)
+    times = {True: [], False: []}
+    peaks = {}
+    with _training_settings(length):
+        for stock in (True, False):
+            _mini_checkpoint_trial(inputs, upstream, positions, stock)
+            samples = [
+                _mini_checkpoint_trial(inputs, upstream, positions, stock, measure_memory=True)[1] for _ in range(3)
+            ]
+            peaks[stock] = {name: max(sample[name] for sample in samples) for name in samples[0]}
+        for name, size in peaks[False].items():
+            assert size <= peaks[True][name], (
+                f"The training {name} peak is {size} bytes, with stock at {peaks[True][name]}."
+            )
+        for order in ((True, False), (False, True)) * 2:
+            for stock in order:
+                elapsed, _ = _mini_checkpoint_trial(inputs, upstream, positions, stock)
+                times[stock].append(elapsed)
+        kernel_ms, stock_ms = median(times[False]), median(times[True])
+        log(
+            f"The Mini checkpoint call took {kernel_ms:.3f} ms with the kernel and {stock_ms:.3f} ms with stock. "
+            f"Pass peaks in bytes were {peaks[False]} for the kernel and {peaks[True]} for stock."
+        )
+        assert kernel_ms < stock_ms, f"The training call took {kernel_ms:.3f} ms, with stock at {stock_ms:.3f} ms."
+
+
+def _logged_route(logged, fragment):
+    return any(fragment in call.args[0].getMessage() for call in logged.call_args_list)
+
+
+def _same_bytes(a, b):
+    return torch.equal(a.detach().contiguous().view(torch.uint8), b.detach().contiguous().view(torch.uint8))
+
+
+def check_training_refusals():
+    """An unsafe operand or incoming gradient takes the stock computation for the same packed documents."""
+    if _skip_training_check():
+        return
+    length = 1025
+    inputs = _mini_operands(length, 6)
+    positions = _packed_positions(length)
+    window = inputs["table"].shape[-1]
+
+    def stock(x):
+        return _mini_call(x, (x["features"] @ x["table"]).transpose(1, 2), positions.clone(), window)
+
+    with _training_settings(length):
+        bad = inputs | {"table": inputs["table"].clone()}
+        bad["table"][0, 0] = 8
+        with torch.no_grad():
+            expected = stock(bad)
+            with (
+                mock.patch.object(admission.logger, "handle", wraps=admission.logger.handle) as logged,
+                _training_forward_visits() as calls,
+            ):
+                actual = _mini_call(
+                    bad, entry.RelativeBiasInputs(bad["features"], bad["table"]), positions.clone(), window
+                )
+                assert not calls, "An out-of-range table reached the training forward."
+                assert _logged_route(logged, f"used stock for sliding at length {length}, batch 1 (Values).")
+                assert _same_bytes(actual, expected), "Operand refusal changed the stock output."
+        with torch.enable_grad():
+            upstream = _mini_upstream(inputs, 7)
+            upstream.flatten()[0] = 2 * normalization_bound() ** 2
+            baseline = _mini_leaves(inputs)
+            reference = _output_and_adjoints(stock(baseline), baseline, upstream)
+            leaves = _mini_leaves(inputs)
+            with mock.patch.object(admission.logger, "handle", wraps=admission.logger.handle) as logged:
+                output = _served_mini_call(leaves, positions.clone(), window)
+                assert _logged_route(
+                    logged, f"served sliding at length {length}, batch 1, layout packed, form one row."
+                )
+                result = _output_and_adjoints(output, leaves, upstream)
+                assert _logged_route(
+                    logged, f"used stock for sliding at length {length}, batch 1 (incoming gradient)."
+                ), "The unsafe incoming gradient did not reach stock."
+            for name in leaves:
+                assert _same_bytes(result[name], reference[name]), (
+                    f"Incoming-gradient refusal changed the stock {name} gradient."
+                )
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -471,6 +610,8 @@ def run(ctx) -> dict:
     record_check(checks, "training_wiring", check_training_wiring)
     record_check(checks, "training_parity", check_training_parity)
     record_check(checks, "training_forward_identity", check_training_forward_identity)
+    record_check(checks, "training_time_and_memory", check_training_time_and_memory)
+    record_check(checks, "training_refusals", check_training_refusals)
     return {"checks": checks}
 
 
