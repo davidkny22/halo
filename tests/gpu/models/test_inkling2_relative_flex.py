@@ -6,6 +6,7 @@ the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 to
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
 at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -122,8 +123,10 @@ def _eager_attention(query, key, value, relative, sinks) -> torch.Tensor:
     index = distance.clamp(0, extent - 1)[None, None].expand(1, query.shape[1], -1, -1)
     bias = relative.gather(-1, index).masked_fill((distance < 0) | (distance >= extent), 0.0)
     causal = torch.full((length, length), float("-inf"), device=query.device, dtype=query.dtype).triu(1)[None, None]
+    layer = _Layer()
+    layer.num_key_value_groups = query.shape[1] // key.shape[1]
     out, _ = inkling2_modeling.eager_attention_forward(
-        _Layer(), query, key, value, causal, scaling=query.shape[-1] ** -0.5, position_bias=bias, sinks=sinks
+        layer, query, key, value, causal, scaling=query.shape[-1] ** -0.5, position_bias=bias, sinks=sinks
     )
     return out
 
@@ -344,6 +347,113 @@ def check_training_wiring():
                 check_served()
 
 
+def _mini_leaves(inputs, dtype=torch.bfloat16):
+    return {name: value.detach().to(dtype=dtype, copy=True).requires_grad_() for name, value in inputs.items()}
+
+
+def _mini_upstream(inputs, seed):
+    query = inputs["q"]
+    generator = torch.Generator(device=query.device).manual_seed(seed)
+    return torch.randn(query.shape, device=query.device, generator=generator).to(torch.bfloat16)
+
+
+@contextmanager
+def _training_forward_visits():
+    calls = []
+    forward = checkpoint._forward
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs["record"] if "record" in kwargs else args[-1])
+        return forward(*args, **kwargs)
+
+    with mock.patch.object(checkpoint, "_forward", counted):
+        yield calls
+
+
+def _served_mini_call(x, positions, window):
+    with _training_forward_visits() as calls:
+        out = _mini_call(x, entry.RelativeBiasInputs(x["features"], x["table"]), positions, window)
+    recorded = torch.is_grad_enabled() and any(t.requires_grad for t in x.values())
+    assert calls == [recorded], "The public call did not run the expected Inkling 2 training forward."
+    return out
+
+
+def _output_and_adjoints(out, leaves, upstream):
+    gradients = torch.autograd.grad(out, tuple(leaves.values()), upstream.to(out.dtype))
+    return {"output": out.detach(), **dict(zip(leaves, gradients, strict=True))}
+
+
+def _mini_results(inputs, upstream, positions, arm):
+    x = _mini_leaves(inputs, torch.float64 if arm == "eager" else torch.bfloat16)
+    if arm == "kernel":
+        out = _served_mini_call(x, positions, None)
+    else:
+        relative = (x["features"] @ x["table"]).transpose(1, 2)
+        if arm == "eager":
+            q, k, v = (x[name].transpose(1, 2) for name in ("q", "k", "v"))
+            out = _eager_attention(q, k, v, relative, x["sink"].transpose(1, 2).unsqueeze(-1))
+        else:
+            out = _mini_call(x, relative, positions, None)
+    return _output_and_adjoints(out, x, upstream)
+
+
+def _check_quantity(name, result, stock, reference):
+    energy = reference.square().sum().item()
+    if energy == 0:
+        assert not stock.count_nonzero() and not result.count_nonzero(), f"{name} must be zero on a zero reference."
+        return
+
+    def errors(value):
+        error = value.double() - reference
+        return (
+            math.sqrt(error.square().sum().item() / energy),
+            (error * reference).sum().item() / energy,
+            error.abs().max().item(),
+        )
+
+    size, lean, worst = errors(result)
+    stock_size, stock_lean, stock_worst = errors(stock)
+    magnitude = reference.abs().max().item()
+    spacing = math.ldexp(1.0, max(-133, math.frexp(magnitude)[1] - 8))
+    assert size <= 3.87 * stock_size, f"{name} relative RMS error is {size}, with stock at {stock_size}."
+    assert abs(lean - stock_lean) <= 0.0033, f"{name} lean is {lean}, with stock at {stock_lean}."
+    assert worst <= 3.87 * stock_worst + spacing, f"{name} maximum error is {worst}, with stock at {stock_worst}."
+
+
+def check_training_parity():
+    """Compare the Mini output and each leaf adjoint with eager float64 at stock-calibrated limits."""
+    if _skip_training_check():
+        return
+    length = 1536
+    x = _mini_operands(length, 1)
+    upstream = _mini_upstream(x, 2)
+    positions = torch.arange(length, device=DEV).unsqueeze(0)
+    with _training_settings(length), torch.enable_grad():
+        reference = _mini_results(x, upstream, positions.clone(), "eager")
+        stock = _mini_results(x, upstream, positions.clone(), "stock")
+        result = _mini_results(x, upstream, positions.clone(), "kernel")
+        for name, truth in reference.items():
+            _check_quantity(name, result[name], stock[name], truth)
+
+
+def check_training_forward_identity():
+    """The detached forward and gradient recomputation return identical Mini output bytes."""
+    if _skip_training_check():
+        return
+    length = 1536
+    x = _mini_operands(length, 3)
+    positions = torch.arange(length, device=DEV).unsqueeze(0)
+    with _training_settings(length):
+        with torch.no_grad():
+            first = _served_mini_call(_mini_leaves(x), positions.clone(), None)
+        with torch.enable_grad():
+            again = _served_mini_call(_mini_leaves(x), positions.clone(), None)
+        assert again.requires_grad, "The second call must record its backward."
+        assert torch.equal(first.contiguous().view(torch.uint8), again.detach().contiguous().view(torch.uint8)), (
+            "The two training forwards returned different output bytes."
+        )
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -359,6 +469,8 @@ def run(ctx) -> dict:
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     record_check(checks, "training_wiring", check_training_wiring)
+    record_check(checks, "training_parity", check_training_parity)
+    record_check(checks, "training_forward_identity", check_training_forward_identity)
     return {"checks": checks}
 
 
