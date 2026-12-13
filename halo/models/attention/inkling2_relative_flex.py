@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 PLAIN_FLOOR = 1024
-PACKED_FLOOR: int | None = None
+PACKED_FLOOR: int | None = 1024
 FULL_ROW_RANGES: tuple[tuple[int, int], ...] = ()
 SLIDING_ROW_RANGES: tuple[tuple[int, int], ...] = ()
 _MAX_TRAINING_LENGTH = 32768
