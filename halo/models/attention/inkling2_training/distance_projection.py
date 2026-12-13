@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+SLAB_EXTENTS = 16
+
 
 @triton.jit(do_not_specialize=["ROWS"], do_not_specialize_on_alignment=["ROWS"])
 def _project(Rows, Weight, Plane, ROWS, R: tl.constexpr, E: tl.constexpr, BR: tl.constexpr, BE: tl.constexpr):

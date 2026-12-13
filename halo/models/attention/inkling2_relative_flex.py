@@ -1,10 +1,9 @@
-"""The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
-logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
-KV-cache decode step runs the eager attention."""
+"""Inkling 2 text attention uses a checkpointed B300 kernel or FlexAttention with relative logits and sinks.
+The vision tower and cached decode use the family's eager attention."""
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import NamedTuple
 
@@ -15,9 +14,20 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
+from halo.models.attention.determinism import flash_attention_deterministic
+from halo.models.attention.inkling2_training import admission
+from halo.models.attention.inkling2_training.row_plan import get_row_plan
+from halo.runtime.ranks import launcher_global_world_size
+
 logger = logging.getLogger(__name__)
 
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
+PLAIN_FLOOR = 1024
+PACKED_FLOOR: int | None = None
+FULL_ROW_RANGES: tuple[tuple[int, int], ...] = ()
+SLIDING_ROW_RANGES: tuple[tuple[int, int], ...] = ()
+_MAX_TRAINING_LENGTH = 32768
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
 # with the forward.
@@ -141,49 +151,10 @@ def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, 
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
-def inkling2_relative_flex_attention(
-    module: torch.nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    scaling: float,
-    dropout: float = 0.0,
-    sliding_window: int | None = None,
-    position_bias: RelativeBiasInputs | torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
-    position_ids: torch.Tensor | None = None,
-    **kwargs,
-) -> tuple[torch.Tensor, None]:
-    """Text calls take relative bias inputs or compact logits of shape ``[B, H, Q, rel_extent]``.
-    Queries have shape ``[B, H, Q, D]``, keys and values ``[B, KV, Q, D]``, and sinks ``[B, H, Q, 1]``.
-    The optional padding mask has two dimensions.
-
-    The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
-    ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
-    ``exp(sink) / (exp(lse) + exp(sink))`` of the softmax mass, so the output is the sink-free attention scaled by
-    ``sigmoid(lse - sink)``.
-
-    A KV-cache decode step (fewer queries than keys) arrives with the eager mask and the dense relative bias, and runs
-    the eager attention. So does the composite's vision tower, whose config carries the same implementation name and
-    whose attention passes neither a relative bias nor sinks."""
-    if position_bias is None and sinks is None:
-        return inkling2_modeling.eager_attention_forward(
-            module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs
-        )
+def _stock_text_attention(
+    query, key, value, attention_mask, scaling, dropout, sliding_window, position_bias, sinks, position_ids
+):
     batch, _, length, _ = query.shape
-    if key.shape[2] != length:
-        return inkling2_modeling.eager_attention_forward(
-            module,
-            query,
-            key,
-            value,
-            attention_mask,
-            scaling,
-            dropout=dropout,
-            position_bias=position_bias,
-            sinks=sinks,
-        )
     if dropout:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes no attention dropout, got {dropout}.")
     if position_bias is None or sinks is None:
@@ -242,6 +213,159 @@ def inkling2_relative_flex_attention(
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
     return out.transpose(1, 2).contiguous(), None
+
+
+def _stock_training_inputs(
+    window, scale, surface, length, batch, reason, query, key, value, features, table, sinks, positions
+):
+    admission.log_stock(reason, surface, length, batch)
+    out, _ = _stock_text_attention(
+        query, key, value, None, scale, 0.0, window, RelativeBiasInputs(features, table), sinks, positions
+    )
+    return out
+
+
+def _recover_stock(stock, q, k, v, features, table, sink, positions):
+    return stock(
+        "incoming gradient",
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        features,
+        table,
+        sink.transpose(1, 2).unsqueeze(-1),
+        positions,
+    )
+
+
+def _training_call(query, key, value, mask, scale, dropout, window, bias, sinks, positions, surface):
+    batch, heads, length, width = query.shape
+    if env_flag("HALO_INKLING2_FORCE_STOCK"):
+        return None, "HALO_INKLING2_FORCE_STOCK"
+    backend = admission.get_training_backend(query.device)
+    if backend is None:
+        return None, "Card"
+    if launcher_global_world_size() != 1:
+        return None, "Rank count"
+    if flash_attention_deterministic() or torch.are_deterministic_algorithms_enabled():
+        return None, "Mode"
+    features, table = bias
+    if key.ndim != 4 or value.ndim != 4 or features.ndim != 4 or table.ndim != 2:
+        return None, "Storage"
+    if (heads, key.shape[1], width, features.shape[-1], table.shape[1]) != (24, 8, 128, 16, 1024) or window not in (
+        None,
+        1024,
+    ):
+        return None, "Layer"
+    if sinks is None or dropout or scale != width**-0.5:
+        return None, "Arguments"
+    if any(t.dtype != torch.bfloat16 or t.device != query.device for t in (query, key, value, features, table, sinks)):
+        return None, "Types"
+    if mask is not None or not admission.supports_positions(positions, query.device, batch, length):
+        return None, "Row layout"
+    if not PLAIN_FLOOR <= length <= _MAX_TRAINING_LENGTH:
+        return None, "Length"
+    if (
+        batch < 1
+        or key.shape != (batch, 8, length, width)
+        or value.shape != key.shape
+        or features.shape != (batch, length, heads, 16)
+        or table.shape != (16, 1024)
+        or any(t.layout != torch.strided for t in (query, key, value, features, table, sinks))
+        or not table.is_contiguous()
+        or sinks.shape != (batch, heads, length, 1)
+    ):
+        return None, "Storage"
+
+    plan = get_row_plan(positions, window, batch, length, table.shape[1], query.device)
+    if plan is None:
+        return None, "Row layout"
+    if plan.packed and (PACKED_FLOOR is None or length < PACKED_FLOOR):
+        return None, "Length"
+    ranges = FULL_ROW_RANGES if window is None else SLIDING_ROW_RANGES
+    together = 2 <= batch <= min(32, 65536 // length) and any(low <= length <= high for low, high in ranges)
+    if batch > 2 and not together and table.requires_grad:
+        return None, "Table"
+
+    dispatch, interface = backend
+    operands = dispatch.map_operands(query, key, value, features, table, sinks)
+    if not dispatch.supports_storage(operands, plan, together):
+        return None, "Storage"
+    stock = functools.partial(_stock_training_inputs, window, scale, surface, length, batch)
+    out, served = dispatch.run_batch(
+        operands,
+        plan,
+        together,
+        interface,
+        positions,
+        (query, key, value, features, sinks),
+        functools.partial(stock, "Values"),
+        functools.partial(_recover_stock, stock),
+    )
+    if out is None:
+        return None, "Values"
+    if served:
+        form = "one row" if batch == 1 else "rows together" if together else "one call per row"
+        admission.log_served(surface, length, batch, "packed" if plan.packed else "plain", form)
+    return out, None
+
+
+def inkling2_relative_flex_attention(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    sliding_window: int | None = None,
+    position_bias: RelativeBiasInputs | torch.Tensor | None = None,
+    sinks: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    **kwargs,
+) -> tuple[torch.Tensor, None]:
+    """Serve qualified B300 text calls with the checkpointed kernel and other text calls with FlexAttention.
+    The vision tower and cached decode use the family's eager attention."""
+    if position_bias is None and sinks is None:
+        return inkling2_modeling.eager_attention_forward(
+            module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs
+        )
+    batch, _, length, _ = query.shape
+    if key.shape[2] != length:
+        return inkling2_modeling.eager_attention_forward(
+            module,
+            query,
+            key,
+            value,
+            attention_mask,
+            scaling,
+            dropout=dropout,
+            position_bias=position_bias,
+            sinks=sinks,
+        )
+    surface = "full" if sliding_window is None else "sliding"
+    if isinstance(position_bias, RelativeBiasInputs):
+        out, reason = _training_call(
+            query,
+            key,
+            value,
+            attention_mask,
+            scaling,
+            dropout,
+            sliding_window,
+            position_bias,
+            sinks,
+            position_ids,
+            surface,
+        )
+        if out is not None:
+            return out, None
+    else:
+        reason = "tensor position_bias" if position_bias is not None else "Arguments"
+    admission.log_stock(reason, surface, length, batch)
+    return _stock_text_attention(
+        query, key, value, attention_mask, scaling, dropout, sliding_window, position_bias, sinks, position_ids
+    )
 
 
 def register_inkling2_relative_flex() -> str:

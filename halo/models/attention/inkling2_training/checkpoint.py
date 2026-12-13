@@ -3,7 +3,7 @@
 import torch
 from torch.autograd.function import once_differentiable
 
-from halo.models.attention.inkling2_training.distance_projection import finish_slab, project_slab
+from halo.models.attention.inkling2_training.distance_projection import SLAB_EXTENTS, finish_slab, project_slab
 from halo.models.attention.inkling2_training.distant import (
     backward_distant,
     forward_distant,
@@ -15,12 +15,10 @@ from halo.models.attention.inkling2_training.normalization import is_upstream_sa
 from halo.models.attention.inkling2_training.row_plan import RowPlan
 from halo.models.attention.inkling2_training.sink import split_sink_gradient
 
-_SLAB_EXTENTS = 16
-
 
 def _forward(q, k, v, features, table, sink, first, segments, interface, record):
     length = q.shape[1]
-    capacity = _SLAB_EXTENTS * table.shape[1]
+    capacity = SLAB_EXTENTS * table.shape[1]
     out = torch.empty_like(q)
     write_lse = record or bool(segments)
     log_mass = torch.empty_like(sink, dtype=torch.float32) if write_lse else sink
@@ -53,7 +51,7 @@ class _CheckpointAttention(torch.autograd.Function):
         out, key_out, log_mass = _forward(q, k, v, features, table, sink, first, segments, interface, True)
         ctx.save_for_backward(q, k, v, features, table, sink, first, key_out, log_mass)
         ctx.segments, ctx.interface, ctx.recover = segments, interface, recover
-        ctx.early = uses_early_distant_reverse(q, k, table, segments, _SLAB_EXTENTS * table.shape[1])
+        ctx.early = uses_early_distant_reverse(q, k, table, segments, SLAB_EXTENTS * table.shape[1])
         return out
 
     @staticmethod
@@ -78,7 +76,7 @@ class _CheckpointAttention(torch.autograd.Function):
         else:
             dq, dk, dv = (torch.empty_like(t) for t in (q, k, v))
         batch, length = q.shape[:2]
-        capacity = _SLAB_EXTENTS * table.shape[1]
+        capacity = SLAB_EXTENTS * table.shape[1]
         sole = batch == 1 and length <= capacity
         dx = torch.empty_like(features)
         dw = torch.empty_like(table) if sole else torch.zeros_like(table, dtype=torch.float32)

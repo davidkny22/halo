@@ -5,7 +5,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from halo.models.segment_markers import positions_restart
+_PLAN_ATTR = "_inkling2_training_row_plans"
 
 
 class DistantSegment(NamedTuple):
@@ -61,12 +61,9 @@ def build_row_plan(positions, window, batch, length, extent, device):
         positions = torch.arange(length, device=device).unsqueeze(0)
     elif positions.ndim == 1:
         positions = positions.unsqueeze(0)
-    host = None
-    if window is None and length > extent:
-        host = positions.detach().cpu().numpy()
-        packed = bool(np.any(host[:, 1:] == 0))
-    else:
-        packed = positions_restart(positions)
+    host = positions.detach().cpu().numpy() if window is None and length > extent else None
+    inspected = positions if host is None else host
+    packed = bool((inspected[..., 1:] == 0).any())
     if packed and batch != 1:
         return None
     segments = () if host is None else _distant_segments(host, extent)
@@ -84,3 +81,19 @@ def build_row_plan(positions, window, batch, length, extent, device):
         first = first.expand(batch, -1).contiguous()
         segments = tuple(seg._replace(row=index) for index in range(batch) for seg in segments)
     return BatchPlan(RowPlan(first, segments), single)
+
+
+def get_row_plan(positions, window, batch, length, extent, device):
+    """Reuse the plan only on its original positions object at the same mutation version."""
+    if positions is None or torch.is_inference_mode_enabled() or positions.is_inference():
+        return build_row_plan(positions, window, batch, length, extent, device)
+    version = positions._version
+    cache = getattr(positions, _PLAN_ATTR, None)
+    if cache is None or cache[0] != version:
+        cache = (version, {})
+        setattr(positions, _PLAN_ATTR, cache)
+    entries = cache[1]
+    key = (window, batch, length)
+    if key not in entries:
+        entries[key] = build_row_plan(positions, window, batch, length, extent, device)
+    return entries[key]
