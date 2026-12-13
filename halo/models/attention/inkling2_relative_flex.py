@@ -25,8 +25,8 @@ logger = logging.getLogger(__name__)
 INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 PLAIN_FLOOR = 1024
 PACKED_FLOOR: int | None = 1024
-FULL_ROW_RANGES: tuple[tuple[int, int], ...] = ()
-SLIDING_ROW_RANGES: tuple[tuple[int, int], ...] = ()
+FULL_ROW_RANGES: tuple[tuple[int, int], ...] = ((1024, 32768),)
+SLIDING_ROW_RANGES: tuple[tuple[int, int], ...] = ((1024, 32768),)
 _MAX_TRAINING_LENGTH = 32768
 
 # Set on the forward's ``position_ids``, so every layer and the checkpoint recompute share the masks and they are freed
